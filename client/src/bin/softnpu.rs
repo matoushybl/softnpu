@@ -31,7 +31,7 @@ use softnpu_client::cli::get_styles;
 use softnpu_client::config::{Config, Port};
 use std::fs::read_to_string;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -122,7 +122,7 @@ struct Stats {
     rx_bytes: AtomicU64,
     tx_pkts: AtomicU64,
     rx_err: AtomicU64,
-    /// Frames dropped because a transmit queue was full.
+    /// TX queue send failures (queue disconnected).
     tx_dropped: AtomicU64,
     /// Number of times the blocking recv returned (one "wakeup").
     wakeups: AtomicU64,
@@ -210,22 +210,19 @@ fn init_logger() -> Logger {
     slog::Logger::root(drain, slog::o!())
 }
 
-/// Enqueue a fully-built frame for the transmit thread to send. Never blocks:
-/// if the queue is full the frame is dropped (and counted).
+/// Enqueue a fully-built frame for the transmit thread to send. Blocks when
+/// the queue is full so a slow TX handler backpressures the receive path.
 fn enqueue(
     sender: &SyncSender<Vec<u8>>,
     buf: Vec<u8>,
     stats: &Stats,
     log: &Logger,
 ) {
-    match sender.try_send(buf) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            stats.tx_dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            warn!(log, "tx queue disconnected");
-        }
+    // Blocking send: backpressure through the receive thread (and hence the
+    // DLPI stream) is preferable to silently dropping frames.
+    if sender.send(buf).is_err() {
+        stats.tx_dropped.fetch_add(1, Ordering::Relaxed);
+        warn!(log, "tx queue disconnected");
     }
 }
 
@@ -477,29 +474,25 @@ fn recv_loop<F>(
 
     loop {
         let t0 = Instant::now();
-        let n = match dlpi::recv(dh, &mut src, &mut msg, -1, Some(&mut recvinfo))
-        {
-            Ok((_, n)) => n,
-            Err(e) => {
-                stats.rx_err.fetch_add(1, Ordering::Relaxed);
-                error!(log, "rx error: {}", e);
-                continue;
-            }
-        };
+        let n =
+            match dlpi::recv(dh, &mut src, &mut msg, -1, Some(&mut recvinfo)) {
+                Ok((_, n)) => n,
+                Err(e) => {
+                    stats.rx_err.fetch_add(1, Ordering::Relaxed);
+                    error!(log, "rx error: {}", e);
+                    continue;
+                }
+            };
         stats
             .block_ns
             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stats.wakeups.fetch_add(1, Ordering::Relaxed);
-        // Test hook: if this file exists, skip the pipeline (recv-only rate).
-        let bypass = std::path::Path::new("/softnpu/softnpu.drop").exists();
 
         let mut batch = 0u64;
         stats.rx_pkts.fetch_add(1, Ordering::Relaxed);
         stats.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         let h0 = Instant::now();
-        if !bypass {
-            handle(&msg[..n]);
-        }
+        handle(&msg[..n]);
         stats
             .handle_ns
             .fetch_add(h0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -507,8 +500,13 @@ fn recv_loop<F>(
         // Drain the rest of the burst without going back to the scheduler.
         loop {
             let r0 = Instant::now();
-            let n = match dlpi::recv(dh, &mut src, &mut msg, 0, Some(&mut recvinfo))
-            {
+            let n = match dlpi::recv(
+                dh,
+                &mut src,
+                &mut msg,
+                0,
+                Some(&mut recvinfo),
+            ) {
                 Ok((_, n)) => n,
                 Err(e) if is_timeout(&e) => break,
                 Err(e) => {
@@ -524,9 +522,7 @@ fn recv_loop<F>(
             stats.rx_pkts.fetch_add(1, Ordering::Relaxed);
             stats.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
             let h0 = Instant::now();
-            if !bypass {
-                handle(&msg[..n]);
-            }
+            handle(&msg[..n]);
             stats
                 .handle_ns
                 .fetch_add(h0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -547,16 +543,31 @@ fn spawn_reporter(stats: Arc<Stats>, log: Logger) {
             let d = |i: usize| cur[i] - last[i];
             let pps = d(0) as f64 / 5.0;
             let bps = d(1) as f64 / 5.0;
-            let avg_proc_us =
-                if d(0) > 0 { d(7) as f64 / d(0) as f64 / 1000.0 } else { 0.0 };
-            let avg_send_us =
-                if d(2) > 0 { d(8) as f64 / d(2) as f64 / 1000.0 } else { 0.0 };
-            let avg_lock_us =
-                if d(0) > 0 { d(9) as f64 / d(0) as f64 / 1000.0 } else { 0.0 };
-            let avg_handle_us =
-                if d(0) > 0 { d(10) as f64 / d(0) as f64 / 1000.0 } else { 0.0 };
-            let avg_recv_us =
-                if d(5) > 0 { d(11) as f64 / d(5) as f64 / 1000.0 } else { 0.0 };
+            let avg_proc_us = if d(0) > 0 {
+                d(7) as f64 / d(0) as f64 / 1000.0
+            } else {
+                0.0
+            };
+            let avg_send_us = if d(2) > 0 {
+                d(8) as f64 / d(2) as f64 / 1000.0
+            } else {
+                0.0
+            };
+            let avg_lock_us = if d(0) > 0 {
+                d(9) as f64 / d(0) as f64 / 1000.0
+            } else {
+                0.0
+            };
+            let avg_handle_us = if d(0) > 0 {
+                d(10) as f64 / d(0) as f64 / 1000.0
+            } else {
+                0.0
+            };
+            let avg_recv_us = if d(5) > 0 {
+                d(11) as f64 / d(5) as f64 / 1000.0
+            } else {
+                0.0
+            };
             // Use stdout directly so the numbers show up regardless of the
             // slog env-logger filter.
             println!(
@@ -660,28 +671,43 @@ async fn run(log: Logger) -> Result<()> {
         // ingress handler: sidecar rx -> pipeline -> tx queue
         let sw_ = sw.clone();
         let txq_ = txq.clone();
-        let pipe_ = pipe.clone();
+        let pipe_ = pipelines[2 * index].clone();
         let stats_ = stats.clone();
         let log_ = log.clone();
         let dh = port.sidecar;
         thread::Builder::new()
             .name(format!("ingress-{}", index))
             .spawn(move || {
-                info!(log_, "ingress packet handler running for port {}", index);
+                info!(
+                    log_,
+                    "ingress packet handler running for port {}", index
+                );
                 let mut scratch = Vec::with_capacity(buf_len);
-                recv_loop(dh, buf_len, stats_.clone(), log_.clone(), move |data| {
-                    process_ingress_packet(
-                        index, data, &sw_, &txq_, &pipe_, &mut scratch, &stats_,
-                        &log_,
-                    )
-                });
+                recv_loop(
+                    dh,
+                    buf_len,
+                    stats_.clone(),
+                    log_.clone(),
+                    move |data| {
+                        process_ingress_packet(
+                            index,
+                            data,
+                            &sw_,
+                            &txq_,
+                            &pipe_,
+                            &mut scratch,
+                            &stats_,
+                            &log_,
+                        )
+                    },
+                );
             })
             .expect("spawn ingress handler");
 
         // egress handler: scrimlet rx -> pipeline -> tx queue
         let sw_ = sw.clone();
         let txq_ = txq.clone();
-        let pipe_ = pipe.clone();
+        let pipe_ = pipelines[2 * index + 1].clone();
         let stats_ = stats.clone();
         let log_ = log.clone();
         let dh = port.scrimlet;
@@ -691,19 +717,25 @@ async fn run(log: Logger) -> Result<()> {
                 info!(log_, "egress packet handler running for port {}", index);
                 let mut frame = vec![0u8; buf_len];
                 let mut scratch = Vec::with_capacity(buf_len);
-                recv_loop(dh, buf_len, stats_.clone(), log_.clone(), move |data| {
-                    process_egress_packet(
-                        index,
-                        data,
-                        &mut frame,
-                        &sw_,
-                        &txq_,
-                        &pipe_,
-                        &mut scratch,
-                        &stats_,
-                        &log_,
-                    );
-                });
+                recv_loop(
+                    dh,
+                    buf_len,
+                    stats_.clone(),
+                    log_.clone(),
+                    move |data| {
+                        process_egress_packet(
+                            index,
+                            data,
+                            &mut frame,
+                            &sw_,
+                            &txq_,
+                            &pipe_,
+                            &mut scratch,
+                            &stats_,
+                            &log_,
+                        );
+                    },
+                );
             })
             .expect("spawn egress handler");
     }
@@ -733,16 +765,37 @@ async fn run(log: Logger) -> Result<()> {
                 Err(_) => continue,
             };
 
-        if let Err(e) = softnpu::handle_management_message(
-            msg,
-            &pipe,
-            &uds,
-            client.as_ref(),
-            config.ports.len(),
-        )
-        .await
-        {
-            error!(log, "management request failed"; "error" => %e);
+        match &msg {
+            softnpu::ManagementRequest::TableAdd(_)
+            | softnpu::ManagementRequest::TableRemove(_)
+            | softnpu::ManagementRequest::TableClear(_) => {
+                for p in pipelines.iter() {
+                    if let Err(e) = softnpu::handle_management_message(
+                        msg.clone(),
+                        p,
+                        &uds,
+                        client.as_ref(),
+                        config.ports.len(),
+                    )
+                    .await
+                    {
+                        error!(log, "management request failed"; "error" => %e);
+                    }
+                }
+            }
+            _ => {
+                if let Err(e) = softnpu::handle_management_message(
+                    msg,
+                    &pipelines[0],
+                    &uds,
+                    client.as_ref(),
+                    config.ports.len(),
+                )
+                .await
+                {
+                    error!(log, "management request failed"; "error" => %e);
+                }
+            }
         }
     }
 }
